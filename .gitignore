@@ -1,0 +1,22 @@
+# Rust build output and packaged releases
+/target/
+/dist/
+
+# Local configuration, credentials and exported attendance data
+config.json
+.env
+.env.*
+!.env.example
+*.csv
+/assets/screenshot.png
+
+# Local sandbox permission recovery records
+/.dsh-acl-recovery/
+
+# Editor and OS files
+/.idea/
+/.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
