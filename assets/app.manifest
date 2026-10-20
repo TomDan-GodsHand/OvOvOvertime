@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="OvOvOvertime" version="0.1.0.0" processorArchitecture="*" />
+  <assemblyIdentity type="win32" name="OvOvOvertime" version="@VERSION_QUAD@" processorArchitecture="*" />
   <!-- 关键：以当前用户权限运行，禁止 Windows 的「安装程序检测」把本程序误判成安装包而弹 UAC -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

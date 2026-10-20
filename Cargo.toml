@@ -32,6 +32,8 @@ base64 = "0.22"
 rand = "0.8"
 dirs = "6"
 anyhow = "1"
+# Git tag versions use SemVer ordering, including prereleases.
+semver = "1"
 
 [profile.release]
 opt-level = "z"

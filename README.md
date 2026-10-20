@@ -18,22 +18,103 @@
 | 明细 | 日期 / 星期 / 类型 / 班次 / 上班 / 下班 / 加班 / 请假 / 备注 |
 | 汇总 | 工作日加班 / 休息日加班 / 合计 / 请假 / 扣除后 / 加班天数 / 最晚下班 |
 | 导出 | 点「导出 CSV」时弹**系统「另存为」对话框现场选路径**；明细 + 汇总两个文件 |
-| 规则 | **全部固定，不可配置**（见 §4）；设置页只填连接信息 |
+| 规则 | **全部固定，不可配置**（见 §4） |
+| 更新 | 可关闭自动检查；手动检查本地/共享目录，确认后更新并重启 |
 
-## 2. 构建
+## 2. 构建与版本
+
+本地打包默认离线，CI 使用在线 `--locked` 构建。Windows x86_64 需要 Rust MSVC 工具链、Visual Studio Build Tools（含 Windows SDK / rc.exe）和 PowerShell 7（`pwsh`）。首次使用需先在可联网环境下载依赖；本机依赖已缓存时可离线构建。
 
 ```powershell
 cd OvOvOvertime
-cargo build --offline --release
-# 产物：target\release\OvOvOvertime.exe
+cargo build --offline --locked --release
+# 普通构建：target/release/OvOvOvertime.exe
+cargo test --offline --locked
 
-# 生成发布产物（自动复制并改名）：dist\加班时长小助手.exe
-powershell -ExecutionPolicy Bypass -File package.ps1
+# 默认离线打包，固定目标 x86_64-pc-windows-msvc
+pwsh -File package.ps1
+# 在线打包：允许 Cargo 下载锁文件中指定的依赖
+pwsh -File package.ps1 -Online
+# 包目录：dist/<版本>/OvOvOvertime-windows-x86_64.exe + update.json
+# 兼容副本：dist/加班时长小助手.exe
 ```
 
-- **必须带 `--offline`**（本机 HTTPS 出网故障，依赖只能走本地 cargo 缓存）。
-- 测试：`cargo test --offline`。
-- exe 里嵌入了图标、版本信息（资源管理器「属性」显示产品名）和 `asInvoker` 清单（不申请管理员）。
+程序的 `--version`、设置页和 exe 的版本字符串来自 Git，`Cargo.toml` 的 package version 仅保留开发基线，不作为发布版本：
+
+- 干净工作区的 HEAD 正好对应规范 tag 时，版本为完整 tag，例如 `v1.2.3`、`v1.3.0-rc.1`。tag 的三段数字无前导零，各段不超过 65535，以适配 Windows 资源字段；预发布部分遵循 SemVer，数字标识符也不能有前导零。不接受构建元数据 `+...`。
+- 无版本 tag 或显式使用 `-Development` 时为 `0.1.0-dev.g<12位Git哈希>`；有未提交/未跟踪修改时追加 `.dirty`。即使 HEAD 有正式 tag，脏工作区也只产生开发版本。
+- 源码归档没有 Git/HEAD 时明确警告并回退为 `0.1.0-dev.archive`，禁止作为正式 release 打包。
+- 多个版本 tag 指向同一 HEAD 时必须用 `-Release -Tag` 指明版本；打包脚本的 `-Tag` 必须搭配 `-Release`。`build.rs` 将版本通过 `OVOV_VERSION_TAG` 编入程序；不要手工设置此变量伪造版本。
+
+Windows 数值资源和 manifest 使用 `MAJOR.MINOR.PATCH.0`（开发版为 `0.1.0.0`），资源字符串保留完整 tag/开发版本和预发布标识。资源模板生成到 Cargo 的 `OUT_DIR`，不改写源码。普通构建嵌入资源失败时警告；严格发布构建失败即停止。打包脚本还会核对产物内的 ProductVersion，拒绝旧 exe。
+
+### 2.0.1 更新设置与安装
+
+在顶栏「软件更新」窗口中可关闭启动自动检查，也可随时手动检查；发现新版后需确认安装。安装助手等待旧进程结束，保留备份、替换 exe，并沿用原工作目录重启；新版完成界面初始化后才清理备份，启动失败则恢复旧版。同一程序路径的更新互斥执行；磁盘程序已被另一实例更新时，旧实例必须先关闭重开。配置与登录凭据沿用原路径。安装失败可查看 `%TEMP%/OvOvOvertime-update-*/install.log`；系统临时目录不可写时，依次回退到 `%LOCALAPPDATA%/OvOvOvertime/updates/` 与程序目录 `.ovov-update-cache/` 下的同名临时子目录。
+
+在更新窗口配置可访问的本地路径或 UNC 共享盘路径，例如 `\\fileserver\tools\releases`。程序支持以下两种布局，每个 manifest 与 exe 必须同目录：
+
+```text
+根目录布局：
+更新根目录/
+├─ update.json
+└─ OvOvOvertime-windows-x86_64.exe
+
+版本子目录布局：
+更新根目录/
+├─ v1.2.3/
+│  ├─ update.json
+│  └─ OvOvOvertime-windows-x86_64.exe
+└─ v1.2.4/
+   ├─ update.json
+   └─ OvOvOvertime-windows-x86_64.exe
+```
+
+更新器读取根目录 `update.json` 和一层 `v*/update.json`，只推荐**高于当前版本的稳定 SemVer**。有多个候选时按版本高低选择，不依赖文件时间或目录字典顺序。正式共享盘更新包应来自 `v1.2.3` 这样的稳定 tag 构建；`v1.3.0-rc.1` 等预发布包和开发包用于验证，不向用户推荐更新。
+
+更新 manifest 格式如下，`notes` 可省略，`sha256` 是 exe 实际内容的 64 位十六进制 SHA-256：
+
+```json
+{
+  "tag": "v1.2.3",
+  "asset": "OvOvOvertime-windows-x86_64.exe",
+  "sha256": "<exe 的 64 位 SHA-256 十六进制值>",
+  "notes": "本次更新说明（可选）"
+}
+```
+
+程序从配置目录复制候选文件，通过 SHA-256 和 exe 格式校验后才启动系统 PowerShell 安装助手。SHA-256 用于校验文件内容，发布来源仍依赖可信的共享目录和访问权限。部署时**先复制 exe，最后复制 `update.json`**；也可先在更新根目录之外的临时位置复制完整版本目录，完成后再放入更新根目录，避免客户端读到半复制包。遇到内容不完整的包时，SHA-256 校验会拒绝安装。
+
+### 2.0.2 Git tag、CI artifact 与手工部署
+
+`.github/workflows/ci.yml` 在分支 push、`v*` tag push、PR 和手动 `workflow_dispatch` 时运行 Windows x86_64 测试、在线 `--locked` 构建及打包，并通过 `actions/upload-artifact` 保存 exe 和 `update.json`。工作流权限始终为 `contents: read`，产物保留 30 天供维护者下载。
+
+正式共享盘部署流程如下（示例版本请替换，仅在改动已审查、提交且测试通过后执行）：
+
+1. 确认 `git status --short` 为空，包括未跟踪文件，创建规范稳定 tag 并推送指定 tag 触发 CI：
+
+   ```powershell
+   git tag -a v1.2.3 -m "Build v1.2.3"
+   # 可选：先在本地严格离线打包验证
+   pwsh -File package.ps1 -Release -Tag v1.2.3
+   # 将已经审查的提交推到远端后，推送指定 tag
+   git push origin v1.2.3
+   ```
+
+2. 在 GitHub 仓库的 **Actions → CI → 对应 tag 的成功运行 → Artifacts** 下载 `windows-x86_64-v1.2.3`，解压后核对同目录包含 `OvOvOvertime-windows-x86_64.exe` 和 `update.json`。
+3. 按上面的复制顺序放入共享盘根目录，或完整的 `v1.2.3` 一层子目录。客户端将更新目录指向该共享盘根目录，手动检查或等待启动自动检查，确认后安装。
+
+CI 将 tag 经 `BUILD_TAG` 环境变量传给脚本并校验，使用 `-Online -Release -Tag $env:BUILD_TAG`，严格要求规范 exact tag 与干净工作区。分支和 PR 构建，以及选择分支的手动构建，使用 `-Online -Development`，即使该提交恰好有 tag 也生成开发版本。手动构建选择 tag 时仍走严格 tag 流程。开发 artifact 仅供维护者验证，**不要复制进正式共享盘更新根目录或其版本子目录**。开发 manifest 使用不带 `v` 的开发版本，目录更新器会报版本解析错误，可能影响正式更新检查。
+
+只验证版本/manifest 脚本、不调用 Cargo：
+
+```powershell
+pwsh -File scripts/test-release.ps1
+rustc --edition=2021 --test scripts/version.rs -o "$env:TEMP/ovov-version-tests.exe"
+& "$env:TEMP/ovov-version-tests.exe"
+```
+
+工作流需提交到 GitHub 后由对应事件执行；本地脚本检查不代表远端 CI 已运行。
 
 ### 2.1 依赖说明
 
@@ -42,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 | `eframe` | 关闭默认 features，只开 `glow` + `default_fonts` | 默认后端 wgpu 体积大；glow 足够画表格 |
 | `ureq` | 关闭默认 features（不带 TLS） | OA 是内网 `http://`，关掉 TLS 不依赖 rustls/ring（ring 需要 MSVC C 编译器，本机会报 D8050） |
 | `image` | 只开 png | 解码窗口图标；本来就在 eframe 依赖图里 |
-| `embed-resource`（build 依赖） | 3 | 嵌入 exe 图标/版本信息/清单；失败只警告不阻断 |
+| `embed-resource`（build 依赖） | 3 | 嵌入 exe 图标/版本信息/清单；严格 release 失败时阻断 |
 | 文件对话框 | 直接调用 comdlg32 `GetSaveFileNameW`（手写 FFI） | 不引入 `rfd` 等新 crate |
 
 ## 2.2 登录方式（二选一）
@@ -60,12 +141,12 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 粘贴时支持三种形态（保存时自动规范化）：
 
 1. 整段请求头：`JSESSIONID=abc; ts=123; login_locale=zh_CN`
-2. 开发者工具的「名称/值」表格（制表符 + 引号，空值也行）：
+2. 开发者工具的「名称/值」表格（制表符 + 引号，空值也行；下例用 `<TAB>` 表示实际制表符）：
 
    ```text
-   JSESSIONID	"16C5D8AA..."
-   loginPageURL	""
-   ts	"1792404832070"
+   JSESSIONID<TAB>"16C5D8AA..."
+   loginPageURL<TAB>""
+   ts<TAB>"1792404832070"
    ```
 
 3. 每行一个 `name: value` / `name=value`
@@ -74,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 
 ## 3. 配置
 
-**只保存连接信息**（服务器 / 登录方式 / 账号 / 密码密文 / Cookie）和上次查询区间；计算规则不写配置。
+保存连接信息（服务器 / 登录方式 / 账号 / 密码密文 / Cookie）、上次查询区间和更新设置（自动检查、更新目录）；计算规则不写配置。旧配置没有更新字段时使用默认值。
 
 路径优先级：
 
@@ -136,7 +217,7 @@ cargo test --offline
 | `tests/csv_test.rs` | BOM、表头、RFC4180 转义、数字格式、目录创建 |
 | `tests/pipeline_test.rs` | 端到端：fixture → 规则 → 汇总 → CSV，校验文件名、BOM、行列数、负数净额 |
 
-规则引擎/配置/日期/模型/界面另有单元测试。离线验证：**101 个测试通过，3 个真实 OA 联调测试默认跳过**。
+规则引擎/配置/日期/模型/界面另有单元测试。离线验证：**108 个测试通过，3 个真实 OA 联调测试默认跳过**。
 
 `tests/fixtures/` 里的 10 个周期 JSON 来自真实接口回放，**已脱敏**（姓名/工号/人员 id 等替换，日期与打卡保持原样）。
 
@@ -176,7 +257,7 @@ cargo test --offline --test real_oa_test -- --ignored --nocapture
 OvOvOvertime/
 ├─ Cargo.toml
 ├─ build.rs                  # 图标 + 版本信息 + manifest
-├─ package.ps1               # 构建并生成 dist\加班时长小助手.exe
+├─ package.ps1               # 按 Git 版本打包 exe + update.json
 ├─ allow-firewall.ps1        # 可选：加防火墙出站放行规则（需管理员）
 ├─ assets/                   # icon.png / icon.ico / app.rc / app.manifest / screenshot.png
 ├─ src/
@@ -186,7 +267,9 @@ OvOvOvertime/
 │  ├─ model.rs               # 接口 serde 模型 + 文本打卡解析
 │  ├─ rules.rs               # 加班规则引擎（固定口径）
 │  ├─ csv_export.rs          # CSV 导出（弹窗选路径）
-│  ├─ config.rs              # 配置读写（只存连接信息）
+│  ├─ config.rs              # 配置读写（连接 / 查询 / 更新设置）
+│  ├─ version.rs             # 编译期 Git tag / 开发版本
+│  ├─ updater.rs             # 本地 / 共享目录更新
 │  ├─ dates.rs               # 手写日期运算 + epoch→本地时间
 │  ├─ dpapi.rs               # Windows DPAPI 凭据保护
 │  ├─ file_dialog.rs         # 原生「另存为」对话框（Win32 FFI）
@@ -206,13 +289,13 @@ OvOvOvertime/
 | **Windows 已保护你的电脑**（SmartScreen） | 未签名 / 带「来自 Internet」标记 | 点「更多信息 → 仍要运行」；或右键属性「解除锁定」 |
 | **Defender 防病毒「发现威胁」** | 未签名小工具被 ML 启发式误报 | 加排除项，或提交 <https://www.microsoft.com/en-us/wdsi/filesubmission> 复核 |
 
-程序行为（可审计）：只访问配置里的 OA 地址、只调用考勤查询接口；不监听端口；无自更新、无开机自启；密码只存 DPAPI 密文。
+程序行为（可审计）：访问配置里的 OA 地址，以及启用更新检查时配置的更新目录；安装更新需用户确认；不监听端口、无开机自启；密码只存 DPAPI 密文。
 
 「未知发布者」的根因是没有代码签名证书。exe 已嵌入 `asInvoker` 清单，不会弹 UAC 提权；SmartScreen 只能靠签名/信誉解决。
 
 ## 7. 已知限制
 
-- 只支持 `http://` 的 OA 地址（原因见 §2.1）；需要 https 时要打开 TLS 并解决本机 C 工具链问题。
+- OA 请求只支持 `http://`（原因见 §2.1）；更新包通过本地目录或共享盘分发。
 - 原生「另存为」对话框只在 Windows 实现；其它平台会直接导出到 `<exe 目录>/exports`。
 - 只统计当前登录人（接口支持查他人，未做多人界面）。
 - 依赖 OA 的字段语义（`is_holiday`、`sign_datetime`/文本打卡、`leaveDatas`）；OA 升级改字段时需要重新核对口径。

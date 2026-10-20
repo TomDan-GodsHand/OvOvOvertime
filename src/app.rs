@@ -28,6 +28,7 @@ use crate::dates;
 use crate::dpapi;
 use crate::model::AttData;
 use crate::rules::{self, ComputeCtx, DayOvertime, Summary};
+use crate::updater::{self, UpdateInfo, UpdateSettings};
 
 /// 成功/已配置。
 const COLOR_OK: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
@@ -59,6 +60,55 @@ enum FetchMsg {
     },
     /// 最终结果。
     Done(Result<Vec<(String, AttData)>, ApiError>),
+}
+
+/// 更新任务独立于 OA 登录/拉取，错误只显示在更新状态中。
+enum UpdateMsg {
+    Checked(Result<Option<UpdateInfo>, String>),
+    Installed(Result<(), String>),
+}
+
+struct UpdateUi {
+    draft: UpdateSettings,
+    show: bool,
+    job: Option<Receiver<UpdateMsg>>,
+    installing: bool,
+    restarting: bool,
+    status: String,
+    error: bool,
+    available: Option<UpdateInfo>,
+    confirming: bool,
+}
+
+impl UpdateUi {
+    fn new(settings: &UpdateSettings) -> Self {
+        Self {
+            draft: settings.clone(),
+            show: false,
+            job: None,
+            installing: false,
+            restarting: false,
+            status: if settings.directory.trim().is_empty() {
+                "尚未配置共享盘，请填写共享盘或本地更新目录".to_string()
+            } else {
+                "尚未检查更新".to_string()
+            },
+            error: false,
+            available: None,
+            confirming: false,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.restarting
+    }
+
+    fn invalidate_candidate(&mut self) {
+        self.available = None;
+        self.confirming = false;
+        self.error = false;
+        self.status = "更新目录已修改，请保存并重新检查".to_string();
+    }
 }
 
 /// 设置窗口的编辑缓冲（只编辑连接信息，保存前不写回 Cfg）。
@@ -118,6 +168,7 @@ pub struct App {
     /// 是否找到中文字体（找不到时顶栏提示，界面仍可用）。
     pub has_cjk: bool,
     cfg: Cfg,
+    updates: UpdateUi,
     /// 当前选择的周期区间。
     range: Range,
     show_settings: bool,
@@ -176,6 +227,7 @@ impl App {
             config_warning: None,
             config_saved_path: None,
             last_export_dir: None,
+            updates: UpdateUi::new(&cfg.updates),
             cfg,
         };
 
@@ -193,6 +245,9 @@ impl App {
                 "尚未配置登录信息：请在「设置」里填写服务器与账号/密码或 Cookie".to_string();
             app.draft = SettingsDraft::from_cfg(&app.cfg);
             app.show_settings = true;
+        }
+        if app.cfg.updates.auto_check && !app.cfg.updates.directory.trim().is_empty() {
+            app.start_update_check(&cc.egui_ctx);
         }
         app
     }
@@ -230,17 +285,126 @@ impl App {
                 "请先在「设置」里填写服务器与账号/密码或 Cookie",
             ),
             LoginState::Configured => (COLOR_OK, "已配置", "登录凭据已保存；拉取时自动登录"),
-            LoginState::Failed => (
-                COLOR_ERR,
-                "失败",
-                "最近一次连接/登录失败，详见底部状态栏",
-            ),
+            LoginState::Failed => (COLOR_ERR, "失败", "最近一次连接/登录失败，详见底部状态栏"),
         }
     }
 
     // ------------------------------------------------------------------
     // 工作线程
     // ------------------------------------------------------------------
+
+    /// 只在保存成功后提交更新设置，避免重启后丢失当前配置。
+    fn save_update_settings(&mut self) -> bool {
+        let mut candidate = self.cfg.clone();
+        candidate.updates = self.updates.draft.clone();
+        candidate.updates.directory = candidate.updates.directory.trim().to_string();
+        candidate.last_range = Some(self.range);
+        match candidate.save() {
+            Ok(path) => {
+                self.cfg = candidate;
+                self.updates.draft = self.cfg.updates.clone();
+                self.config_saved_path = Some(path);
+                self.config_warning = None;
+                self.updates.error = false;
+                true
+            }
+            Err(e) => {
+                self.updates.error = true;
+                self.updates.status =
+                    format!("无法保存配置，尚未开始更新：{e}。请检查配置目录权限后重试");
+                false
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.updates.busy() {
+            return;
+        }
+        self.updates.available = None;
+        self.updates.confirming = false;
+        self.updates.error = false;
+        if self.cfg.updates.directory.trim().is_empty() {
+            self.updates.status = "尚未配置共享盘，请填写共享盘或本地更新目录".to_string();
+            return;
+        }
+        self.updates.status = "正在检查更新…".to_string();
+        let settings = self.cfg.updates.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = updater::check_for_update(&settings).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateMsg::Checked(result));
+            ctx.request_repaint();
+        });
+        self.updates.job = Some(rx);
+    }
+
+    fn start_update_install(&mut self, ctx: &egui::Context) {
+        if self.updates.busy() || !self.updates.confirming {
+            return;
+        }
+        let Some(info) = self.updates.available.clone() else {
+            return;
+        };
+        if !self.save_update_settings() {
+            return;
+        }
+        self.updates.confirming = false;
+        self.updates.installing = true;
+        self.updates.error = false;
+        self.updates.status = format!("正在准备安装 {}，完成后将自动重启…", info.tag);
+        let ctx = ctx.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = updater::install_update(&info).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateMsg::Installed(result));
+            ctx.request_repaint();
+        });
+        self.updates.job = Some(rx);
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let message = match &self.updates.job {
+            Some(rx) => match rx.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.updates.job = None;
+                    self.updates.installing = false;
+                    self.updates.error = true;
+                    self.updates.status = "更新线程意外退出，请重试".to_string();
+                    return;
+                }
+            },
+            None => return,
+        };
+        self.updates.job = None;
+        self.updates.installing = false;
+        match message {
+            UpdateMsg::Checked(Ok(Some(info))) => {
+                self.updates.status = format!("发现新版本 {}", info.tag);
+                self.updates.available = Some(info);
+                self.updates.show = true;
+            }
+            UpdateMsg::Checked(Ok(None)) => {
+                self.updates.status = "未发现可用的更新版本".to_string();
+            }
+            UpdateMsg::Checked(Err(e)) => {
+                self.updates.error = true;
+                self.updates.status = format!("检查更新失败：{e}");
+            }
+            UpdateMsg::Installed(Ok(())) => {
+                self.updates.restarting = true;
+                self.updates.status = "安装助手已启动，正在关闭并重启…".to_string();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            UpdateMsg::Installed(Err(e)) => {
+                self.updates.error = true;
+                self.updates.status = format!("安装更新失败：{e}。可再次点击更新重试");
+            }
+        }
+    }
 
     /// 启动一次自动登录（工作线程）。
     fn start_login(&mut self, ctx: &egui::Context) {
@@ -553,6 +717,9 @@ impl App {
                     self.draft = SettingsDraft::from_cfg(&self.cfg);
                     self.show_settings = true;
                 }
+                if ui.button("软件更新").clicked() {
+                    self.updates.show = true;
+                }
                 ui.separator();
 
                 let (color, text, tip) = self.login_badge();
@@ -671,6 +838,18 @@ impl App {
                 }
             }
             ui.label(format!("状态：{}", self.status));
+            ui.horizontal_wrapped(|ui| {
+                if self.updates.error {
+                    ui.colored_label(COLOR_ERR, format!("更新：{}", self.updates.status));
+                } else {
+                    ui.weak(format!("更新：{}", self.updates.status));
+                }
+                if (self.updates.error || self.updates.available.is_some())
+                    && ui.small_button("查看更新").clicked()
+                {
+                    self.updates.show = true;
+                }
+            });
             ui.add_space(3.0);
         });
     }
@@ -814,6 +993,108 @@ impl App {
             });
     }
 
+    /// 软件更新有自己的编辑缓冲，不要求先配置 OA 登录信息。
+    fn updates_window(&mut self, ctx: &egui::Context) {
+        if !self.updates.show {
+            return;
+        }
+        let mut open = true;
+        let mut do_check = false;
+        let mut do_save = false;
+        let mut do_install = false;
+        let busy = self.updates.busy();
+        egui::Window::new("软件更新")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(600.0)
+            .show(ctx, |ui| {
+                ui.label(format!("当前版本：{}", crate::version::VERSION));
+                let mut directory_changed = false;
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.checkbox(&mut self.updates.draft.auto_check, "启动时自动检查更新");
+                    ui.label("更新目录（共享盘或本地目录）");
+                    directory_changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.updates.draft.directory)
+                                .desired_width(540.0)
+                                .hint_text(r"\\server\share\updates 或 C:\updates"),
+                        )
+                        .changed();
+                    ui.weak("仅推荐比当前版本更新的稳定版本。修改设置后请保存。");
+                    ui.horizontal(|ui| {
+                        do_save = ui.button("保存更新设置").clicked();
+                        do_check = ui.button("保存并检查更新").clicked();
+                    });
+                });
+                // 同一帧先丢弃旧候选，再绘制安装按钮；即使改回原目录也必须重新检查。
+                if directory_changed {
+                    self.updates.invalidate_candidate();
+                }
+                ui.separator();
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if self.updates.installing {
+                            "正在准备更新，请稍候…"
+                        } else if self.updates.restarting {
+                            "正在重启…"
+                        } else {
+                            "正在检查更新，请稍候…"
+                        });
+                    });
+                }
+                if self.updates.error {
+                    ui.colored_label(COLOR_ERR, &self.updates.status);
+                } else {
+                    ui.label(&self.updates.status);
+                }
+                if let Some(info) = &self.updates.available {
+                    ui.label(egui::RichText::new(format!("可用版本：{}", info.tag)).strong());
+                    ui.label(format!("来源：{}", info.source_label));
+                    if !info.notes.trim().is_empty() {
+                        egui::ScrollArea::vertical()
+                            .id_salt("update_release_notes")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.label(&info.notes);
+                            });
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("更新并重启…"))
+                        .clicked()
+                    {
+                        self.updates.confirming = true;
+                    }
+                }
+                if self.updates.confirming && !busy {
+                    ui.separator();
+                    ui.colored_label(COLOR_WARN, "确认更新？程序将关闭，安装完成后自动重新启动。");
+                    ui.weak("已保存的配置和当前查询区间将保留；明细可先导出 CSV。");
+                    ui.horizontal(|ui| {
+                        do_install = ui.button("确认更新并重启").clicked();
+                        if ui.button("暂不更新").clicked() {
+                            self.updates.confirming = false;
+                        }
+                    });
+                }
+            });
+        self.updates.show = open;
+        if (do_save || do_check) && self.save_update_settings() {
+            if do_check {
+                self.start_update_check(ctx);
+            } else {
+                self.updates.status = if self.cfg.updates.directory.trim().is_empty() {
+                    "尚未配置共享盘，请填写共享盘或本地更新目录".to_string()
+                } else {
+                    "更新设置已保存".to_string()
+                };
+            }
+        }
+        if do_install {
+            self.start_update_install(ctx);
+        }
+    }
+
     /// 设置窗口。
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
@@ -881,7 +1162,9 @@ impl App {
                 ui.label(egui::RichText::new("计算规则（固定，不可修改）").strong());
                 ui.weak("• 加班起算：18:00（工作日与休息日统一，周末上班算正常上班）");
                 ui.weak("• 取整单位：30 分钟（不足 30 分钟舍弃）");
-                ui.weak("• 请假扣减：只扣「调休假」（年假/丧假/事假/病假只展示），出差/公出不算请假");
+                ui.weak(
+                    "• 请假扣减：只扣「调休假」（年假/丧假/事假/病假只展示），出差/公出不算请假",
+                );
                 ui.weak("• 整日请假也计入扣减；扣除后允许负数");
                 ui.weak("• 加班统计只看打卡，与是否申请加班单无关");
 
@@ -950,12 +1233,14 @@ impl eframe::App for App {
         // 先收工作线程的消息，再画界面。
         self.poll_login();
         self.poll_fetch(&ctx);
+        self.poll_updates(&ctx);
 
         self.top_bar(ui);
         self.range_bar(ui);
         self.bottom_bar(ui);
         self.center_panel(ui);
         self.settings_window(&ctx);
+        self.updates_window(&ctx);
     }
 }
 
@@ -1028,9 +1313,6 @@ fn range_cycle_ids(range: &Range) -> Vec<(i32, u32)> {
     dates::cycles_between((start_year, start_month), (end_year, end_month))
 }
 
-
-
-
 /// epoch 毫秒 → 本地 YYYY-MM-DD（与规则引擎的「今天」口径一致）。
 fn date_from_epoch_ms(epoch_ms: i64, tz_offset_minutes: i32) -> String {
     let (days, _minute) = dates::local_day_and_minute(epoch_ms, tz_offset_minutes);
@@ -1065,9 +1347,8 @@ fn fixtures_dir() -> Option<std::path::PathBuf> {
 /// 读取一个周期的离线响应（JSON 结构与网关响应一致，可用 tests/fixtures）。
 fn load_fixture(dir: &std::path::Path, year: i32, month: u32) -> Result<AttData, ApiError> {
     let path = dir.join(format!("{year:04}-{month:02}.json"));
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        ApiError::Network(format!("读取离线数据失败（{}）：{e}", path.display()))
-    })?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| ApiError::Network(format!("读取离线数据失败（{}）：{e}", path.display())))?;
     crate::api::parse_att_response(&text)
 }
 
@@ -1083,6 +1364,19 @@ fn today_string(tz_offset_minutes: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfigured_update_directory_is_idle_without_error() {
+        let settings = UpdateSettings {
+            auto_check: true,
+            directory: "   ".to_string(),
+        };
+        let updates = UpdateUi::new(&settings);
+        assert!(!updates.busy());
+        assert!(!updates.error);
+        assert!(updates.available.is_none());
+        assert!(updates.status.contains("尚未配置共享盘"));
+    }
 
     #[test]
     fn ten_cycle_range_display_matches_design_doc() {

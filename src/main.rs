@@ -7,6 +7,10 @@ use eframe::egui;
 use overtime_tracker::app::App;
 
 fn main() -> eframe::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("OvOvOvertime {}", overtime_tracker::version::VERSION);
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 560.0])
@@ -25,7 +29,12 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             let has_cjk = overtime_tracker::fonts::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc, has_cjk)))
+            let app = App::new(cc, has_cjk);
+            // The previous version keeps its backup until native GUI creation succeeds.
+            if let Some(path) = std::env::var_os("OVOV_UPDATE_HEALTH_FILE") {
+                let _ = std::fs::write(path, b"ready");
+            }
+            Ok(Box::new(app))
         }),
     )
 }

@@ -17,3 +17,5 @@ pub mod file_dialog;
 pub mod fonts;
 pub mod model;
 pub mod rules;
+pub mod updater;
+pub mod version;

@@ -1,6 +1,6 @@
 //! 配置读写（设计文档 §12）。
 //!
-//! 只保存**连接信息**（服务器、登录方式、账号、Cookie）和上次查询的区间；
+//! 保存连接信息（服务器、登录方式、账号、Cookie）、上次查询区间和软件更新设置；
 //! 加班计算规则全部固定在代码里（见 `rules` 模块），不再写进配置。
 //!
 //! 路径优先级：
@@ -12,6 +12,8 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use crate::updater::UpdateSettings;
 
 /// 默认 OA 地址。
 pub const DEFAULT_SERVER: &str = "http://oa.mikoptik.cn:7777";
@@ -28,6 +30,9 @@ pub struct Cfg {
     /// 上次查询的周期区间（界面记忆用）。
     #[serde(default)]
     pub last_range: Option<Range>,
+    /// 共享盘更新目录与启动检查开关；旧配置缺省时沿用默认设置。
+    #[serde(default)]
+    pub updates: UpdateSettings,
 }
 
 fn default_server() -> String {
@@ -40,6 +45,7 @@ impl Default for Cfg {
             server: default_server(),
             auth: Auth::default(),
             last_range: None,
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -224,11 +230,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_only_has_connection_info() {
+    fn default_config_has_connection_and_updates() {
         let cfg = Cfg::default();
         assert_eq!(cfg.server, "http://oa.mikoptik.cn:7777");
         assert_eq!(cfg.auth.mode, AuthMode::Password);
         assert!(cfg.last_range.is_none());
+        assert!(cfg.updates.auto_check);
+        assert!(cfg.updates.directory.is_empty());
     }
 
     #[test]
@@ -263,6 +271,8 @@ mod tests {
     fn config_json_roundtrip() {
         let mut cfg = Cfg::default();
         cfg.auth.username = "000000".to_string();
+        cfg.updates.auto_check = false;
+        cfg.updates.directory = r"\\server\share\updates".to_string();
         cfg.last_range = Some(Range {
             start_year: 2026,
             start_month: 1,
@@ -274,6 +284,8 @@ mod tests {
         assert_eq!(back.server, cfg.server);
         assert_eq!(back.auth.username, "000000");
         assert_eq!(back.last_range, cfg.last_range);
+        assert!(!back.updates.auto_check);
+        assert_eq!(back.updates.directory, cfg.updates.directory);
     }
 
     #[test]
@@ -283,5 +295,9 @@ mod tests {
         let cfg: Cfg = serde_json::from_str(raw).expect("旧配置应能反序列化");
         assert_eq!(cfg.server, "http://x:7777");
         assert_eq!(cfg.auth.mode, AuthMode::Cookie);
+        // 缺少 updates 的旧配置仍保留原凭据，并获得默认更新设置。
+        assert_eq!(cfg.auth.cookie, "JSESSIONID=abc");
+        assert!(cfg.updates.auto_check);
+        assert!(cfg.updates.directory.is_empty());
     }
 }

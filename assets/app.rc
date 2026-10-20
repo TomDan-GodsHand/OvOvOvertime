@@ -1,11 +1,12 @@
 #pragma code_page(65001)
 // Windows 资源脚本：exe 文件图标 + 版本信息 + 应用清单（manifest，asInvoker）。
-1 ICON "assets/icon.ico"
-1 24 "assets/app.manifest"
+// Template expanded by build.rs into OUT_DIR; do not compile directly.
+1 ICON "@ICON_PATH@"
+1 24 "@MANIFEST_PATH@"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @VERSION_NUMERIC@
+PRODUCTVERSION @VERSION_NUMERIC@
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -15,11 +16,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "个人工具"
       VALUE "FileDescription", "加班时长小助手"
-      VALUE "FileVersion", "0.1.0"
+      VALUE "FileVersion", "@VERSION_TAG@"
       VALUE "InternalName", "OvOvOvertime"
       VALUE "OriginalFilename", "OvOvOvertime.exe"
       VALUE "ProductName", "加班时长小助手"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "ProductVersion", "@VERSION_TAG@"
     END
   END
   BLOCK "VarFileInfo"

@@ -1,0 +1,69 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      BUILD_TAG: ${{ github.ref_name }}
+      BUILD_REF_TYPE: ${{ github.ref_type }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Resolve and validate build version
+        id: version
+        shell: pwsh
+        run: |
+          . ./scripts/version.ps1
+          if ($env:BUILD_REF_TYPE -eq 'tag') {
+            $version = Get-OvovVersion -Root $PWD.Path -Release -Tag $env:BUILD_TAG
+            'OVOV_RELEASE_BUILD=1' >> $env:GITHUB_ENV
+            "OVOV_RELEASE_TAG=$version" >> $env:GITHUB_ENV
+            'OVOV_DEVELOPMENT_BUILD=0' >> $env:GITHUB_ENV
+          } else {
+            $version = Get-OvovVersion -Root $PWD.Path -Development
+            'OVOV_RELEASE_BUILD=0' >> $env:GITHUB_ENV
+            'OVOV_DEVELOPMENT_BUILD=1' >> $env:GITHUB_ENV
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Test packaging scripts
+        shell: pwsh
+        run: ./scripts/test-release.ps1
+      - name: Test updater installation and rollback
+        shell: pwsh
+        run: ./scripts/test-updater.ps1
+      - name: Test build version rules
+        shell: pwsh
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'ovov-version-tests.exe'
+          rustc --edition=2021 --test scripts/version.rs -o $binary
+          if ($LASTEXITCODE -ne 0) { throw 'rustc version tests failed to compile' }
+          & $binary
+          if ($LASTEXITCODE -ne 0) { throw 'version tests failed' }
+      - name: Test Windows x86_64
+        run: cargo test --locked --all-targets --target x86_64-pc-windows-msvc
+      - name: Build and package
+        shell: pwsh
+        run: |
+          if ($env:BUILD_REF_TYPE -eq 'tag') {
+            ./package.ps1 -Online -Release -Tag $env:BUILD_TAG
+          } else {
+            ./package.ps1 -Online -Development
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-${{ steps.version.outputs.version }}
+          path: dist/${{ steps.version.outputs.version }}/
+          if-no-files-found: error
+          retention-days: 30

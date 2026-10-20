@@ -13,6 +13,7 @@ dependencies = [
  "embed-resource",
  "image",
  "rand",
+ "semver",
  "serde",
  "serde_json",
  "ureq",
